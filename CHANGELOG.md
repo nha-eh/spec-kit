@@ -13,6 +13,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Support for using `.` as a shorthand for current directory in `specify init .` command, equivalent to `--here` flag but more intuitive for users
 
+## [0.0.18] - 2025-09-29
+
+### Added
+
+- **Extended Memory System**: New layer of memory beyond the constitution for dynamic, contextual documentation
+  - New `memory/extended/` directory structure with categories: architecture, domain, integration, operations, reference
+  - Extended memory documents are selectively loaded when referenced by users
+  - Template system for consistent document structure with metadata tracking
+- **New `docify` command**: Interactive CLI command for creating and managing extended memory documents
+  - Interactive category selection with descriptions and examples
+  - Automatic filename generation from topics (kebab-case)
+  - Document listing functionality (`specify docify --list`)
+  - Update existing documents (`specify docify --update`)
+  - Integration with AI agents for contextual document referencing
+- **New `/docify` command template**: AI agent command for interactive document creation following the exact same pattern as `/specify` and `/clarify`
+  - **Template-first approach**: Runs script to copy template to target location, then updates content (matches `/specify` pattern)
+  - **AI-generated SHORT_TITLE**: AI truncates document title to ≤100 chars before passing to script (proper separation of concerns)
+  - **Category determination**: AI determines category first, then passes `--category={selected_category}` to script
+  - **Sequential questioning loop**: presents EXACTLY ONE question at a time with multiple-choice tables or short answers (≤5 words)
+  - **Incremental integration**: applies each answer immediately to document sections after acceptance
+  - Up to 5 targeted questions maximum with early termination support ("done", "good", "no more")
+  - Validation after each write plus final pass to ensure consistency
+  - Cross-referencing with related documents and completion reporting
+- **New extended memory scripts**: `create-extended-doc.sh` and `create-extended-doc.ps1` for template copying and setup
+  - **Required category parameter**: `--category=<category>` ensures proper categorization
+  - **Timestamp-prefixed filenames**: `YYYYMMDD-HHMMSS-{title}.md` format for chronological ordering
+  - **Length-limited filenames**: Automatically truncates to stay under 255 character filesystem limit
+  - **AI-provided short title**: Receives pre-truncated title from AI for consistent filename generation
+  - Directory creation and template copying with proper error handling
+  - JSON output for AI agent integration with all required fields
+
 ## [0.0.17] - 2025-09-22
 
 ### Added

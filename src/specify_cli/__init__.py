@@ -545,6 +545,186 @@ def download_template_from_github(ai_assistant: str, download_dir: Path, *, scri
     return zip_path, metadata
 
 
+def copy_local_template(project_path: Path, ai_assistant: str, script_type: str, is_current_dir: bool = False, *, verbose: bool = True, tracker: StepTracker | None = None) -> Path:
+    """Copy templates from local repository instead of downloading from GitHub.
+    Returns project_path. Uses tracker if provided (with keys: local_copy, generate_commands, cleanup)
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path
+    
+    # Get the path to the local repository (where this script is located)
+    cli_file = Path(__file__)
+    repo_root = cli_file.parent.parent.parent  # Go up from src/specify_cli/__init__.py to repo root
+    
+    if tracker:
+        tracker.add("local_copy", "Copy local templates")
+        tracker.start("local_copy")
+    elif verbose:
+        console.print("Copying from local templates...")
+    
+    try:
+        # Create project directory only if not using current directory
+        if not is_current_dir:
+            project_path.mkdir(parents=True, exist_ok=True)
+        
+        # Create .specify directory structure
+        specify_dir = project_path / ".specify"
+        specify_dir.mkdir(exist_ok=True)
+        
+        # Copy memory directory (includes constitution and extended memory)
+        memory_src = repo_root / "memory"
+        memory_dst = specify_dir / "memory"
+        if memory_src.exists():
+            if memory_dst.exists():
+                shutil.rmtree(memory_dst)
+            shutil.copytree(memory_src, memory_dst)
+            if tracker:
+                tracker.start("local_copy", "copied memory")
+            elif verbose:
+                console.print("Copied memory -> .specify/memory")
+        
+        # Copy scripts directory (appropriate variant)
+        scripts_src = repo_root / "scripts"
+        scripts_dst = specify_dir / "scripts"
+        scripts_dst.mkdir(exist_ok=True)
+        
+        if script_type == "sh" and (scripts_src / "bash").exists():
+            shutil.copytree(scripts_src / "bash", scripts_dst / "bash", dirs_exist_ok=True)
+        elif script_type == "ps" and (scripts_src / "powershell").exists():
+            shutil.copytree(scripts_src / "powershell", scripts_dst / "powershell", dirs_exist_ok=True)
+        
+        # Copy any script files that aren't in variant-specific directories
+        for script_file in scripts_src.glob("*"):
+            if script_file.is_file():
+                shutil.copy2(script_file, scripts_dst / script_file.name)
+        
+        if tracker:
+            tracker.start("local_copy", f"copied scripts/{script_type}")
+        elif verbose:
+            console.print(f"Copied scripts -> .specify/scripts")
+        
+        # Copy templates directory (excluding commands which will be generated)
+        templates_src = repo_root / "templates"
+        templates_dst = specify_dir / "templates"
+        templates_dst.mkdir(exist_ok=True)
+        
+        for template_file in templates_src.rglob("*"):
+            if template_file.is_file() and not str(template_file).endswith("/commands"):
+                # Skip files in commands directory - they'll be generated
+                if "commands" not in template_file.parts:
+                    rel_path = template_file.relative_to(templates_src)
+                    dst_file = templates_dst / rel_path
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(template_file, dst_file)
+        
+        if tracker:
+            tracker.start("local_copy", "copied templates")
+        elif verbose:
+            console.print("Copied templates -> .specify/templates")
+        
+        # Generate AI agent commands
+        if tracker:
+            tracker.add("generate_commands", "Generate AI agent commands")
+            tracker.start("generate_commands")
+        elif verbose:
+            console.print("Generating AI agent commands...")
+        
+        generate_agent_commands_local(project_path, ai_assistant, script_type, repo_root, tracker, verbose)
+        
+        if tracker:
+            tracker.complete("generate_commands", f"generated {ai_assistant} commands")
+        elif verbose:
+            console.print(f"Generated {ai_assistant} commands")
+        
+        if tracker:
+            tracker.complete("local_copy", "local templates copied")
+        elif verbose:
+            console.print("Local template setup complete")
+        
+        return project_path
+        
+    except Exception as e:
+        if tracker:
+            tracker.error("local_copy", str(e))
+        else:
+            if verbose:
+                console.print(f"[red]Error copying local templates:[/red] {e}")
+        raise
+
+
+def generate_agent_commands_local(project_path: Path, ai_assistant: str, script_type: str, repo_root: Path, tracker: StepTracker | None = None, verbose: bool = True):
+    """Generate AI agent commands from local templates."""
+    import re
+    
+    commands_src = repo_root / "templates" / "commands"
+    
+    # Define agent-specific settings
+    agent_configs = {
+        "claude": {"dir": ".claude/commands", "ext": "md", "arg_format": "$ARGUMENTS"},
+        "gemini": {"dir": ".gemini/commands", "ext": "toml", "arg_format": "{{args}}"},
+        "copilot": {"dir": ".github/prompts", "ext": "prompt.md", "arg_format": "$ARGUMENTS"},
+        "cursor": {"dir": ".cursor/commands", "ext": "md", "arg_format": "$ARGUMENTS"},
+        "qwen": {"dir": ".qwen/commands", "ext": "toml", "arg_format": "{{args}}"},
+        "opencode": {"dir": ".opencode/command", "ext": "md", "arg_format": "$ARGUMENTS"},
+        "windsurf": {"dir": ".windsurf/workflows", "ext": "md", "arg_format": "$ARGUMENTS"},
+        "codex": {"dir": ".codex/prompts", "ext": "md", "arg_format": "$ARGUMENTS"},
+        "kilocode": {"dir": ".kilocode/workflows", "ext": "md", "arg_format": "$ARGUMENTS"},
+        "auggie": {"dir": ".augment/commands", "ext": "md", "arg_format": "$ARGUMENTS"},
+    }
+    
+    if ai_assistant not in agent_configs:
+        raise ValueError(f"Unsupported AI assistant: {ai_assistant}")
+    
+    config = agent_configs[ai_assistant]
+    output_dir = project_path / config["dir"]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Process each command template
+    for template_file in commands_src.glob("*.md"):
+        if not template_file.is_file():
+            continue
+            
+        name = template_file.stem
+        content = template_file.read_text()
+        
+        # Extract description and script command from YAML frontmatter
+        description_match = re.search(r'^description:\s*(.+)$', content, re.MULTILINE)
+        description = description_match.group(1).strip() if description_match else f"Command: {name}"
+        
+        script_pattern = rf'^\s*{script_type}:\s*(.+)$'
+        script_match = re.search(script_pattern, content, re.MULTILINE)
+        script_command = script_match.group(1).strip() if script_match else f"(Missing script command for {script_type})"
+        
+        # Replace placeholders
+        body = content.replace("{SCRIPT}", f".specify/{script_command}")
+        body = body.replace("{ARGS}", config["arg_format"])
+        body = body.replace("__AGENT__", ai_assistant)
+        
+        # Remove scripts section from frontmatter
+        body = re.sub(r'^scripts:\s*\n(?:\s+.+\n)*', '', body, flags=re.MULTILINE)
+        
+        # Rewrite paths for .specify structure
+        body = re.sub(r'(/?)memory/', r'.specify/memory/', body)
+        body = re.sub(r'(/?)scripts/', r'.specify/scripts/', body)
+        body = re.sub(r'(/?)templates/', r'.specify/templates/', body)
+        
+        # Generate output based on format
+        if config["ext"] == "toml":
+            # Convert to TOML format
+            # Remove YAML frontmatter and wrap in TOML
+            body_without_frontmatter = re.sub(r'^---\n.*?\n---\n', '', body, flags=re.DOTALL)
+            toml_content = f'description = "{description}"\n\nprompt = """\n{body_without_frontmatter}"""'
+            output_content = toml_content
+        else:
+            # Keep as markdown
+            output_content = body
+        
+        # Write the command file
+        output_file = output_dir / f"{name}.{config['ext']}"
+        output_file.write_text(output_content)
+
+
 def download_and_extract_template(project_path: Path, ai_assistant: str, script_type: str, is_current_dir: bool = False, *, verbose: bool = True, tracker: StepTracker | None = None, client: httpx.Client = None, debug: bool = False, github_token: str = None) -> Path:
     """Download the latest release and extract it to create a new project.
     Returns project_path. Uses tracker if provided (with keys: fetch, download, extract, cleanup)
@@ -759,6 +939,7 @@ def init(
     skip_tls: bool = typer.Option(False, "--skip-tls", help="Skip SSL/TLS verification (not recommended)"),
     debug: bool = typer.Option(False, "--debug", help="Show verbose diagnostic output for network and extraction failures"),
     github_token: str = typer.Option(None, "--github-token", help="GitHub token to use for API requests (or set GH_TOKEN or GITHUB_TOKEN environment variable)"),
+    local: bool = typer.Option(False, "--local", help="Use local templates instead of downloading from GitHub (for development)"),
 ):
     """
     Initialize a new Specify project from the latest template.
@@ -766,7 +947,7 @@ def init(
     This command will:
     1. Check that required tools are installed (git is optional)
     2. Let you choose your AI assistant (Claude Code, Gemini CLI, GitHub Copilot, Cursor, Qwen Code, opencode, Codex CLI, Windsurf, Kilo Code, or Auggie CLI)
-    3. Download the appropriate template from GitHub
+    3. Download the appropriate template from GitHub (or use local templates with --local)
     4. Extract the template to a new project directory or current directory
     5. Initialize a fresh git repository (if not --no-git and no existing repo)
     6. Optionally set up AI assistant commands
@@ -789,6 +970,7 @@ def init(
         specify init --here --ai codex
         specify init --here
         specify init --here --force  # Skip confirmation when current directory not empty
+        specify init my-project --local    # Use local templates for development
     """
     # Show banner first
     show_banner()
@@ -974,7 +1156,10 @@ def init(
             local_ssl_context = ssl_context if verify else False
             local_client = httpx.Client(verify=local_ssl_context)
 
-            download_and_extract_template(project_path, selected_ai, selected_script, here, verbose=False, tracker=tracker, client=local_client, debug=debug, github_token=github_token)
+            if local:
+                copy_local_template(project_path, selected_ai, selected_script, here, verbose=False, tracker=tracker)
+            else:
+                download_and_extract_template(project_path, selected_ai, selected_script, here, verbose=False, tracker=tracker, client=local_client, debug=debug, github_token=github_token)
 
             # Ensure scripts are executable (POSIX)
             ensure_executable_scripts(project_path, tracker=tracker)
@@ -1141,6 +1326,229 @@ def check():
         console.print("[dim]Tip: Install git for repository management[/dim]")
     if not (claude_ok or gemini_ok or cursor_ok or qwen_ok or windsurf_ok or kilocode_ok or opencode_ok or codex_ok or auggie_ok):
         console.print("[dim]Tip: Install an AI assistant for the best experience[/dim]")
+
+
+@app.command()
+def docify(
+    topic: str = typer.Argument(None, help="Topic or title for the extended memory document"),
+    category: str = typer.Option(None, "--category", "-c", help="Document category: architecture, domain, integration, operations, reference"),
+    update: bool = typer.Option(False, "--update", "-u", help="Update an existing document instead of creating new"),
+    list_docs: bool = typer.Option(False, "--list", "-l", help="List existing extended memory documents"),
+):
+    """
+    Create or manage extended memory documents.
+    
+    Extended memory documents capture knowledge beyond the core constitution:
+    - architecture: Technical decisions, patterns, system design
+    - domain: Business rules, domain models, terminology
+    - integration: External APIs, third-party services, protocols
+    - operations: Deployment, monitoring, troubleshooting procedures
+    - reference: Standards, guidelines, checklists, templates
+    
+    Examples:
+        specify docify "API rate limiting strategy"
+        specify docify "user authentication flow" --category architecture
+        specify docify "deployment checklist" --category operations --update
+        specify docify --list
+    """
+    show_banner()
+    
+    # Check if we're in a Specify project
+    specify_dir = Path.cwd() / ".specify"
+    memory_dir = specify_dir / "memory"
+    extended_dir = memory_dir / "extended"
+    
+    if not specify_dir.exists():
+        console.print("[red]Error:[/red] Not in a Specify project directory. Run 'specify init' first.")
+        raise typer.Exit(1)
+    
+    # Create extended directory structure if it doesn't exist
+    if not extended_dir.exists():
+        console.print("[yellow]Creating extended memory directory structure...[/yellow]")
+        categories = ["architecture", "domain", "integration", "operations", "reference"]
+        for cat in categories:
+            (extended_dir / cat).mkdir(parents=True, exist_ok=True)
+        
+        # Create README if it doesn't exist
+        readme_path = extended_dir / "README.md"
+        if not readme_path.exists():
+            console.print("[yellow]Creating extended memory README...[/yellow]")
+            # Copy the README content we created earlier
+            import shutil
+            template_readme = Path(__file__).parent.parent.parent / "memory" / "extended" / "README.md"
+            if template_readme.exists():
+                shutil.copy2(template_readme, readme_path)
+    
+    # Handle list command
+    if list_docs:
+        console.print("[bold]Extended Memory Documents:[/bold]\n")
+        
+        categories = ["architecture", "domain", "integration", "operations", "reference"]
+        found_any = False
+        
+        for cat in categories:
+            cat_dir = extended_dir / cat
+            if cat_dir.exists():
+                docs = list(cat_dir.glob("*.md"))
+                if docs:
+                    found_any = True
+                    console.print(f"[cyan]{cat.title()}:[/cyan]")
+                    for doc in sorted(docs):
+                        console.print(f"  • {doc.stem}")
+                    console.print()
+        
+        if not found_any:
+            console.print("[dim]No extended memory documents found.[/dim]")
+            console.print("[dim]Use 'specify docify <topic>' to create your first document.[/dim]")
+        
+        return
+    
+    # Require topic for create/update operations
+    if not topic:
+        console.print("[red]Error:[/red] Topic is required. Use --help for usage information.")
+        raise typer.Exit(1)
+    
+    # Interactive category selection if not provided
+    if not category and not update:
+        console.print("[bold]Select document category:[/bold]\n")
+        
+        categories = [
+            ("architecture", "Technical decisions & system design", "API patterns, database schemas, service boundaries"),
+            ("domain", "Business rules & domain knowledge", "User workflows, business logic, terminology"),
+            ("integration", "External system connections", "Third-party APIs, webhooks, data formats"),
+            ("operations", "Deployment & operational procedures", "Monitoring, alerts, incident response"),
+            ("reference", "Standards & reference materials", "Code standards, checklists, templates"),
+        ]
+        
+        for i, (cat, desc, examples) in enumerate(categories, 1):
+            console.print(f"[cyan]{i}.[/cyan] [bold]{cat}[/bold] - {desc}")
+            console.print(f"   [dim]Examples: {examples}[/dim]\n")
+        
+        while True:
+            try:
+                choice = typer.prompt("Select category (1-5)")
+                choice_idx = int(choice) - 1
+                if 0 <= choice_idx < len(categories):
+                    category = categories[choice_idx][0]
+                    break
+                else:
+                    console.print("[red]Invalid choice. Please select 1-5.[/red]")
+            except (ValueError, typer.Abort):
+                console.print("[red]Invalid input. Please enter a number 1-5.[/red]")
+    
+    # Generate filename from topic
+    import re
+    filename = re.sub(r'[^\w\s-]', '', topic.lower())
+    filename = re.sub(r'[-\s]+', '-', filename).strip('-')
+    filename = f"{filename}.md"
+    
+    # Determine file path
+    if update:
+        # Search for existing document across all categories
+        found_path = None
+        for cat in ["architecture", "domain", "integration", "operations", "reference"]:
+            potential_path = extended_dir / cat / filename
+            if potential_path.exists():
+                found_path = potential_path
+                category = cat
+                break
+        
+        if not found_path:
+            console.print(f"[red]Error:[/red] Document '{filename}' not found in any category.")
+            console.print("[dim]Use --list to see existing documents or remove --update to create new.[/dim]")
+            raise typer.Exit(1)
+        
+        doc_path = found_path
+    else:
+        doc_path = extended_dir / category / filename
+        
+        if doc_path.exists():
+            console.print(f"[yellow]Warning:[/yellow] Document '{filename}' already exists in {category}.")
+            if not typer.confirm("Do you want to update it?"):
+                raise typer.Exit(0)
+    
+    # Load template or existing document
+    template_path = Path(__file__).parent.parent.parent / "templates" / "extended-doc-template.md"
+    
+    if doc_path.exists():
+        console.print(f"[green]Updating existing document:[/green] {doc_path.relative_to(Path.cwd())}")
+        # For now, just open the file - in the future we could add interactive editing
+        console.print(f"[dim]Edit the document at: {doc_path}[/dim]")
+    else:
+        console.print(f"[green]Creating new document:[/green] {doc_path.relative_to(Path.cwd())}")
+        
+        # Load template and fill basic placeholders
+        if template_path.exists():
+            template_content = template_path.read_text()
+        else:
+            # Fallback template if file doesn't exist
+            template_content = """# {title}
+
+## Overview
+
+{overview}
+
+## Context
+
+{context}
+
+## Content
+
+### Main Section
+
+{content}
+
+## Related Documents
+
+{related_docs}
+
+## References
+
+{references}
+
+## Metadata
+
+**Category**: {category}
+**Created**: {created_date}
+**Last Updated**: {updated_date}
+**Version**: 1.0.0
+**Tags**: {tags}
+"""
+        
+        # Fill basic placeholders
+        from datetime import date
+        today = date.today().isoformat()
+        
+        content = template_content.replace("[DOC_TITLE]", topic)
+        content = content.replace("[DOC_CATEGORY]", category)
+        content = content.replace("[CREATION_DATE]", today)
+        content = content.replace("[LAST_UPDATED]", today)
+        content = content.replace("[DOC_VERSION]", "1.0.0")
+        
+        # Create placeholder content for other fields
+        content = content.replace("[DOC_OVERVIEW]", f"Documentation for {topic}")
+        content = content.replace("[DOC_CONTEXT]", "<!-- Add context about when and why this document is relevant -->")
+        content = content.replace("[SECTION_1_NAME]", "Main Content")
+        content = content.replace("[SECTION_1_CONTENT]", "<!-- Add main content here -->")
+        content = content.replace("[SECTION_2_NAME]", "Additional Information")
+        content = content.replace("[SECTION_2_CONTENT]", "<!-- Add additional information here -->")
+        content = content.replace("[SECTION_3_NAME]", "Examples")
+        content = content.replace("[SECTION_3_CONTENT]", "<!-- Add examples here -->")
+        content = content.replace("[RELATED_DOCS]", "<!-- Add links to related documents -->")
+        content = content.replace("[REFERENCES]", "<!-- Add external references -->")
+        content = content.replace("[DOC_TAGS]", f"{category}, {topic.lower().replace(' ', '-')}")
+        
+        # Write the document
+        doc_path.parent.mkdir(parents=True, exist_ok=True)
+        doc_path.write_text(content)
+        
+        console.print(f"[green]✓[/green] Document created successfully!")
+        console.print(f"[dim]Edit the document to add your content: {doc_path}[/dim]")
+    
+    console.print(f"\n[bold]Next steps:[/bold]")
+    console.print(f"1. Edit the document to add your content")
+    console.print(f"2. Use AI agents to reference this document with:")
+    console.print(f"   [cyan]\"Please reference the {topic} document\"[/cyan]")
 
 
 def main():
